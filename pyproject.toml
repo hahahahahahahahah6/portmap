@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "portmap-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Stable names for local dev-server ports — stop guessing ports across agent sessions"
 readme = "README.md"
 requires-python = ">=3.8"
