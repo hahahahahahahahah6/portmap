@@ -232,3 +232,134 @@ def test_dashboard_serves_table(mapfile):
     finally:
         server.shutdown()
         server.server_close()
+
+@pytest.mark.parametrize("content", ['{broken', '[]', '{"bad": 3}',
+    '{"bad": {}}', '{"bad": {"port": true}}',
+    '{"bad": {"port": 3000, "pid": 1}}'])
+def test_invalid_map_is_not_overwritten(mapfile, capsys, content):
+    mapfile.write_text(content, encoding="utf-8")
+    for command in (["list"], ["get", "bad"], ["watch", "--once"], ["name", "new", "3000"]):
+        with pytest.raises(SystemExit):
+            portmap.main(command)
+        assert "portmap:" in capsys.readouterr().err
+        assert mapfile.read_text(encoding="utf-8") == content
+
+
+def test_bom_and_extra_fields(mapfile):
+    mapfile.write_text('\ufeff{"api": {"port": 1234, "extra": "kept"}}', encoding="utf-8")
+    assert portmap.load_map()["api"]["extra"] == "kept"
+
+
+def test_run_as_name(mapfile, capsys):
+    portmap.main(["name", "run", str(free_port())])
+    portmap.main(["get", "run"])
+    portmap.main(["run", "run", "--", sys.executable, "-c", "import time; time.sleep(120)"])
+    portmap.main(["stop", "run"])
+    portmap.main(["unname", "run"])
+    assert read_map(mapfile) == {}
+
+
+def test_refresh_probe_and_closest(monkeypatch):
+    monkeypatch.setattr(portmap, "pid_alive", lambda pid: True)
+    entry = {"port": 3000, "pid": 42, "status": "down", "note": "stale"}
+    new, changed = portmap.refresh_binding("x", entry, ports_fn=lambda p: set(), listen_fn=lambda p: True)
+    assert changed and new["status"] == "up" and not new["note"]
+    new, changed = portmap.refresh_binding("x", entry, ports_fn=lambda p: {2990, 3010, 4000})
+    assert changed and new["port"] == 2990
+    new, changed = portmap.refresh_binding("x", dict(entry, pid=None), listen_fn=lambda p: True)
+    assert changed and not new["note"]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="requires /proc")
+def test_linux_descendant_listener():
+    port = free_port()
+    child = "import subprocess,sys,time; subprocess.Popen([sys.executable, '-c', sys.argv[1]]); time.sleep(120)"
+    proc = subprocess.Popen([sys.executable, "-c", child, LISTENER_ENV], start_new_session=True,
+                            env={**os.environ, "PORT": str(port)})
+    try:
+        assert wait_listening(port)
+        assert port in portmap.pid_listening_ports(proc.pid)
+    finally:
+        os.killpg(proc.pid, 9)
+        proc.wait()
+
+
+@pytest.mark.parametrize("command", [["watch", "--once"], ["serve"]])
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_bad_interval(mapfile, command, value, capsys):
+    with pytest.raises(SystemExit):
+        portmap.main(command + ["--interval", value])
+    assert "traceback" not in capsys.readouterr().err.lower()
+
+
+@pytest.mark.parametrize("value", ["-1", "65536"])
+def test_bad_dashboard_port(mapfile, value):
+    with pytest.raises(SystemExit):
+        portmap.main(["serve", "--port", value])
+
+
+def test_dashboard_port_in_use(mapfile, capsys):
+    server = portmap.make_dashboard_server(0)
+    try:
+        with pytest.raises(SystemExit):
+            portmap.main(["serve", "--port", str(server.server_address[1])])
+        assert "portmap:" in capsys.readouterr().err
+    finally:
+        server.server_close()
+
+
+def test_port_wrap(monkeypatch, mapfile):
+    monkeypatch.setattr(portmap, "port_listening", lambda p: p == 65535)
+    assert 1024 <= portmap.find_free_port(65536) <= 65535
+    assert portmap.find_free_port(18080) == 18080
+    portmap.main(["run", "x", "--port", "65535", "--", sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        assert read_map(mapfile)["x"]["port"] != 65535
+    finally:
+        portmap.main(["stop", "x"])
+
+
+def test_live_binding_cannot_be_overwritten(mapfile, capsys):
+    portmap.save_map({"x": {"port": 3000, "pid": os.getpid()}})
+    for command in (["name", "x", "3001"], ["run", "x", "--", "ignored"],
+                    ["run", "bad name", "--", "ignored"]):
+        with pytest.raises(SystemExit):
+            portmap.main(command)
+        assert "portmap:" in capsys.readouterr().err
+    assert read_map(mapfile)["x"]["pid"] == os.getpid()
+
+
+def test_json_and_dashboard_api(mapfile, capsys):
+    portmap.main(["list", "--json"])
+    assert json.loads(capsys.readouterr().out) == []
+    portmap.save_map({"z": {"port": 1234}, "a": {"port": 2345}})
+    portmap.main(["list", "--json"])
+    expected = json.loads(capsys.readouterr().out)
+    assert [item["name"] for item in expected] == ["a", "z"]
+    server = portmap.make_dashboard_server(0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1])
+        conn.request("GET", "/api.json")
+        resp = conn.getresponse()
+        assert resp.status == 200 and resp.getheader("Content-Type") == "application/json"
+        assert json.loads(resp.read()) == expected
+        conn.request("GET", "/missing")
+        resp = conn.getresponse()
+        assert resp.status == 404
+        resp.read()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_pid_alive_invalid():
+    for pid in (None, 0, 1, -1, True, "123"):
+        assert not portmap.pid_alive(pid)
+
+
+def test_save_creates_parent(tmp_path, monkeypatch):
+    path = tmp_path / "nested" / "map.json"
+    monkeypatch.setenv("PORTMAP_FILE", str(path))
+    portmap.save_map({})
+    assert json.loads(path.read_text()) == {}
