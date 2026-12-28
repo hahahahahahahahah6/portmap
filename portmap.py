@@ -23,6 +23,8 @@ Only the port-naming problem is solved here. Multi-session orchestration
 import argparse
 import html
 import json
+import math
+import tempfile
 import os
 import re
 import signal
@@ -34,7 +36,7 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_MAP_FILE = os.path.join(os.path.expanduser("~"), ".portmap.json")
 DEFAULT_WATCH_INTERVAL = 5.0
 DEFAULT_DASHBOARD_PORT = 8471
@@ -49,20 +51,40 @@ def map_path():
 
 
 def load_map():
+    path = map_path()
     try:
-        with open(map_path(), "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        die(f"cannot load map {path!r}: {exc}")
+    if not isinstance(data, dict):
+        die(f"invalid map {path!r}: expected an object")
+    for name, entry in data.items():
+        if not isinstance(entry, dict):
+            die(f"invalid entry {name!r} in {path!r}: expected an object")
+        if not valid_port(entry.get("port")):
+            die(f"invalid entry {name!r} in {path!r}: invalid port")
+        pid = entry.get("pid")
+        if pid is not None and (type(pid) is not int or pid <= 1):
+            die(f"invalid entry {name!r} in {path!r}: invalid pid")
+    return data
 
 
 def save_map(data):
-    path = map_path()
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-    os.replace(tmp, path)
+    path = os.path.abspath(map_path())
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=os.path.dirname(path),
+                                         prefix=".portmap-", delete=False) as f:
+            tmp = f.name
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def now_iso():
@@ -70,7 +92,7 @@ def now_iso():
 
 
 def valid_port(port):
-    return isinstance(port, int) and 1 <= port <= 65535
+    return type(port) is int and 1 <= port <= 65535
 
 
 def die(msg, code=1):
@@ -96,11 +118,7 @@ def port_listening(port, host="127.0.0.1", timeout=0.4):
 
 def pid_alive(pid):
     """True if pid exists (cross-platform)."""
-    if not pid:
-        return False
-    try:
-        pid = int(pid)
-    except (TypeError, ValueError):
+    if type(pid) is not int or pid <= 1:
         return False
     if os.name == "nt":
         try:
@@ -151,24 +169,48 @@ def linux_pid_listening_ports(pid):
         try:
             with open(f"/proc/net/{proto}", "r") as f:
                 text = f.read()
-        except (FileNotFoundError, PermissionError):
+        except OSError:
             continue
         inode_port.update(parse_proc_net_tcp(text))
     if not inode_port:
         return set()
-    ports = set()
+    children = {}
     try:
-        fds = os.listdir(f"/proc/{pid}/fd")
-    except (FileNotFoundError, PermissionError, NotADirectoryError):
-        return ports
-    for fd in fds:
+        proc_entries = os.listdir("/proc")
+    except OSError:
+        proc_entries = []
+    for item in proc_entries:
+        if not item.isdigit():
+            continue
         try:
-            link = os.readlink(os.path.join(f"/proc/{pid}/fd", fd))
+            with open(f"/proc/{item}/stat", encoding="utf-8") as f:
+                stat = f.read()
+            tail = stat[stat.rindex(")") + 1:].split()
+            parent = int(tail[1])
+            children.setdefault(parent, []).append(int(item))
+        except (OSError, UnicodeError, ValueError, IndexError):
+            continue
+    ports = set()
+    pending = [pid]
+    seen = set()
+    while pending:
+        current = pending.pop(0)
+        if current in seen:
+            continue
+        seen.add(current)
+        pending.extend(children.get(current, ()))
+        try:
+            fds = os.listdir(f"/proc/{current}/fd")
         except OSError:
             continue
-        m = re.fullmatch(r"socket:\[(\d+)\]", link)
-        if m and m.group(1) in inode_port:
-            ports.add(inode_port[m.group(1)])
+        for fd in fds:
+            try:
+                link = os.readlink(f"/proc/{current}/fd/{fd}")
+            except OSError:
+                continue
+            m = re.fullmatch(r"socket:\[(\d+)\]", link)
+            if m and m.group(1) in inode_port:
+                ports.add(inode_port[m.group(1)])
     return ports
 
 
@@ -242,21 +284,25 @@ def refresh_binding(name, entry, ports_fn=None, listen_fn=None):
     if pid and pid_alive(pid):
         ports = set(ports_fn(pid))
         if port in ports:
-            if entry.get("status") != "up":
-                return mark("up")
+            if entry.get("status") != "up" or entry.get("note"):
+                return mark("up", note=None)
             return entry, False
         if ports:
             # The tracked process moved to a new port: follow it.
-            new_port = sorted(ports)[0]
+            new_port = min(ports, key=lambda p: (abs(p - port), p))
             return mark("up", port=new_port,
                         note=f"auto-updated {port} -> {new_port}")
+        if listen_fn(port):
+            if entry.get("status") != "up" or entry.get("note"):
+                return mark("up", note=None)
+            return entry, False
         return mark("down", note="process alive but not listening")
     if pid and not pid_alive(pid):
         return mark("down", note="process exited")
     # No tracked pid: plain TCP probe of the recorded port.
     if listen_fn(port):
-        if entry.get("status") != "up":
-            return mark("up")
+        if entry.get("status") != "up" or entry.get("note"):
+            return mark("up", note=None)
         return entry, False
     return mark("down", note="nothing listening")
 
@@ -291,12 +337,22 @@ def watch_loop(interval, stop_event=None):
 # commands
 # --------------------------------------------------------------------------
 
+def validate_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        die(f"invalid name {name!r}: use letters, digits, '-' or '_'")
+
+
+def refuse_live_binding(data, name):
+    if pid_alive(data.get(name, {}).get("pid")):
+        die(f"binding {name!r} has a running process; stop it first")
+
+
 def cmd_name(args):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", args.name):
-        die(f"invalid name {args.name!r}: use letters, digits, '-' or '_'")
+    validate_name(args.name)
     if not valid_port(args.port):
         die(f"invalid port {args.port}: must be 1-65535")
     data = load_map()
+    refuse_live_binding(data, args.name)
     if not port_listening(args.port):
         print(f"portmap: warning: nothing is listening on port {args.port} yet",
               file=sys.stderr)
@@ -317,8 +373,17 @@ def cmd_get(args):
     print(entry["port"])
 
 
+def binding_objects(data):
+    fields = ("port", "pid", "cmd", "status", "note", "updated_at")
+    return [dict(name=name, **{field: data[name].get(field) for field in fields})
+            for name in sorted(data)]
+
+
 def cmd_list(args):
     data = load_map()
+    if args.json:
+        print(json.dumps(binding_objects(data)))
+        return
     if not data:
         print("no bindings (use `portmap name <name> <port>`)")
         return
@@ -343,8 +408,8 @@ def cmd_unname(args):
 
 
 def find_free_port(preferred):
-    port = preferred
-    for _ in range(200):
+    port = preferred if 1 <= preferred <= 65535 else 1024
+    for _ in range(65535 - 1024 + 1):
         if not port_listening(port):
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
@@ -365,7 +430,9 @@ def find_free_port(preferred):
 
 
 def cmd_run(args):
+    validate_name(args.name)
     data = load_map()
+    refuse_live_binding(data, args.name)
     entry = data.get(args.name, {})
     preferred = entry.get("port") or args.port or 3000
     if not valid_port(preferred):
@@ -417,10 +484,21 @@ def cmd_stop(args):
             subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
                            capture_output=True, timeout=15)
         else:
-            os.kill(pid, signal.SIGTERM)
+            try:
+                os.killpg(pid, signal.SIGTERM)
+                group = True
+            except OSError:
+                os.kill(pid, signal.SIGTERM)
+                group = False
             time.sleep(1.0)
             if pid_alive(pid):
-                os.kill(pid, signal.SIGKILL)
+                if group:
+                    try:
+                        os.killpg(pid, signal.SIGKILL)
+                    except OSError:
+                        os.kill(pid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
     except (OSError, subprocess.SubprocessError) as exc:
         die(f"could not stop pid {pid}: {exc}")
     if os.name != "nt":
@@ -486,7 +564,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path not in ("/", "/api.json"):
+            self.send_error(404)
+            return
         data = load_map()
+        if self.path == "/api.json":
+            raw = json.dumps(binding_objects(data)).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         rows = []
         for name in sorted(data):
             e = data[name]
@@ -516,7 +605,10 @@ def make_dashboard_server(port):
 
 
 def cmd_serve(args):
-    server = make_dashboard_server(args.port)
+    try:
+        server = make_dashboard_server(args.port)
+    except OSError as exc:
+        die(f"cannot start dashboard on port {args.port}: {exc}")
     actual = server.server_address[1]
     stop = threading.Event()
     t = threading.Thread(target=watch_loop, args=(args.interval, stop),
@@ -537,6 +629,26 @@ def cmd_serve(args):
 # cli
 # --------------------------------------------------------------------------
 
+def positive_interval(value):
+    try:
+        result = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("interval must be positive and finite")
+    if not math.isfinite(result) or result <= 0:
+        raise argparse.ArgumentTypeError("interval must be positive and finite")
+    return result
+
+
+def dashboard_port(value):
+    try:
+        result = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("port must be 0-65535")
+    if not 0 <= result <= 65535:
+        raise argparse.ArgumentTypeError("port must be 0-65535")
+    return result
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="portmap",
@@ -553,6 +665,7 @@ def build_parser():
     s.set_defaults(func=cmd_get)
 
     s = sub.add_parser("list", help="list all bindings")
+    s.add_argument("--json", action="store_true")
     s.set_defaults(func=cmd_list)
 
     s = sub.add_parser("unname", help="remove a binding")
@@ -573,14 +686,14 @@ def build_parser():
     s.set_defaults(func=cmd_stop)
 
     s = sub.add_parser("watch", help="poll and refresh bindings")
-    s.add_argument("--interval", type=float, default=DEFAULT_WATCH_INTERVAL)
+    s.add_argument("--interval", type=positive_interval, default=DEFAULT_WATCH_INTERVAL)
     s.add_argument("--once", action="store_true",
                    help="single refresh pass, then exit")
     s.set_defaults(func=cmd_watch)
 
     s = sub.add_parser("serve", help="live dashboard + background watcher")
-    s.add_argument("--port", type=int, default=DEFAULT_DASHBOARD_PORT)
-    s.add_argument("--interval", type=float, default=DEFAULT_WATCH_INTERVAL)
+    s.add_argument("--port", type=dashboard_port, default=DEFAULT_DASHBOARD_PORT)
+    s.add_argument("--interval", type=positive_interval, default=DEFAULT_WATCH_INTERVAL)
     s.set_defaults(func=cmd_serve)
 
     return p
@@ -639,7 +752,7 @@ def split_run_args(raw):
 def main(argv=None):
     raw = list(sys.argv[1:] if argv is None else argv)
     run_port, run_command = None, None
-    if "run" in raw:
+    if raw and raw[0] == "run":
         raw, run_port, run_command = split_run_args(raw)
     parser = build_parser()
     args = parser.parse_args(raw)
