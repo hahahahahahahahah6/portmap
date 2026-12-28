@@ -20,22 +20,28 @@ portmap name api 3000        # bind the name "api" to port 3000
 portmap run api -- npm run dev   # start it with $PORT set to the mapped port
 portmap get api               # -> 3000   (agents can call this directly)
 portmap list                  # name  port  status table
+portmap list --json           # machine-readable bindings
 portmap serve                 # live dashboard at http://127.0.0.1:8471
 portmap unname api            # remove a binding
 ```
 
 ## How it works
 
-Bindings live in `~/.portmap.json` (override with `PORTMAP_FILE`).
+Bindings live in `~/.portmap.json` (override with `PORTMAP_FILE`). A missing
+file starts an empty map. Corrupt maps and invalid entries produce an error
+and are left untouched; UTF-8 files with a BOM are supported.
 
 - `portmap run <name> -- <cmd>` launches the command detached with
   `$PORT` set to the mapped port and records the child pid.
 - `portmap watch` (or the watcher thread inside `portmap serve`) polls every
   5 seconds. For tracked pids it resolves the pid's **actual** listening
-  ports — via `/proc/net/tcp` on Linux, `netstat -ano` on Windows. If the
+  ports — via `/proc/net/tcp` on Linux, including descendant processes, and
+  `netstat -ano` on Windows. If the
   process moved to a new port, the mapping is **updated automatically**.
   Bindings without a tracked pid are checked with a plain TCP connect probe.
 - `portmap list` / `get` / `serve` always reflect the latest poll.
+  `portmap list --json` returns a name-sorted JSON array; the dashboard
+  exposes the same array at `http://127.0.0.1:8471/api.json`.
 
 Typical agent workflow:
 
@@ -72,7 +78,7 @@ curl http://127.0.0.1:$PORT/health
 |---|---|
 | `portmap name <name> <port>` | bind a stable name to a port |
 | `portmap get <name>` | print the current port (exit 1 if unknown) |
-| `portmap list` | table of all bindings with status |
+| `portmap list [--json]` | table or JSON array of all bindings with status |
 | `portmap unname <name>` | remove a binding |
 | `portmap run <name> [--port P] -- <cmd>` | start cmd detached with `$PORT` set; records pid |
 | `portmap stop <name>` | stop the tracked process |
@@ -82,7 +88,9 @@ curl http://127.0.0.1:$PORT/health
 ## Development
 
 ```bash
-pytest          # 15 tests, stdlib only
+python3 -m venv .venv
+.venv/bin/python -m pip install pytest
+.venv/bin/python -m pytest  # 41 tests
 ```
 
 ## License
